@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=640, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>ポーズ推定</title>
+
+  <!-- TensorFlow.js および BlazePose の読み込み -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection"></script>
+  <style>
+    body { font-family: Arial, sans-serif; text-align: center; }
+    h1 { margin-top: 20px; }
+    .flex-container {
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      gap: 20px;
+      margin-top: 20px;
+    }
+    .camera-box, .pose-container {
+      border: 2px solid black;
+      display: inline-block;
+      vertical-align: top;
+    }
+    .camera-box h3, .pose-container h3 { margin: 5px 0; }
+    .camera-box video {
+      width: 640px;
+      height: 480px;
+      display: block;
+    }
+    .pose-container { background-color: black; }
+    #pose-canvas {
+      width: 640px;
+      height: 480px;
+      display: block;
+    }
+    .controls { margin-top: 15px; }
+    .controls button {
+      margin: 5px;
+      padding: 10px 20px;
+      font-size: 14px;
+      cursor: pointer;
+      background-color: #e0e0e0;
+      border: 1px solid #ccc;
+    }
+    .controls button:active,
+    #start-camera-btn.active,
+    #start-pose-btn.active {
+      background-color: #333;
+      color: #fff;
+    }
+    #status-message { color: #333; font-weight: bold; }
+    #error-message { color: red; }
+    @media (max-width: 700px) {
+      .flex-container { flex-direction: column; align-items: center; }
+    }
+  </style>
+</head>
+<body>
+  <h1>ポーズ推定</h1>
+
+  <div class="flex-container">
+    <div class="camera-box">
+      <h3>カメラ映像のみ</h3>
+      <video id="pose-camera-only" autoplay playsinline muted width="640" height="480"></video>
+    </div>
+    <div class="pose-container">
+      <h3>ポーズ推定結果</h3>
+      <canvas id="pose-canvas" width="640" height="480"></canvas>
+    </div>
+  </div>
+
+  <div class="controls">
+    <button id="start-camera-btn" onclick="startCamera()">カメラ起動</button>
+    <button id="start-pose-btn" onclick="startPoseEstimation()">ポーズ推定開始</button>
+    <button onclick="stopPoseEstimation()">停止</button>
+    <button onclick="captureScreenshotPose()">スクリーンショット</button>
+    <button onclick="saveImagePose()">保存</button>
+  </div>
+
+  <p id="status-message"></p>
+  <p id="error-message"></p>
+
+  <script>
+    const WIDTH = 640;
+    const HEIGHT = 480;
+
+    let stream = null;
+    let poseModel = null;
+    let modelLoadingPromise = null;
+    let poseEstimationRunning = false;
+
+    const poseCameraOnly = document.getElementById("pose-camera-only");
+    const poseCanvas = document.getElementById("pose-canvas");
+    const poseCtx = poseCanvas.getContext("2d");
+    const statusMessage = document.getElementById("status-message");
+    const errorMessage = document.getElementById("error-message");
+
+    function initPoseCanvas() {
+      const dpr = window.devicePixelRatio || 1;
+      poseCanvas.width = WIDTH * dpr;
+      poseCanvas.height = HEIGHT * dpr;
+      poseCanvas.style.width = WIDTH + "px";
+      poseCanvas.style.height = HEIGHT + "px";
+      poseCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      poseCtx.fillStyle = "black";
+      poseCtx.fillRect(0, 0, WIDTH, HEIGHT);
+    }
+
+    function setStatus(text) { statusMessage.innerText = text; }
+    function setError(text) { errorMessage.innerText = text; }
+
+    function waitForVideoReady(video) {
+      return new Promise(resolve => {
+        if (video.readyState >= 2) { resolve(); return; }
+        const onLoaded = () => {
+          video.removeEventListener("loadeddata", onLoaded);
+          resolve();
+        };
+        video.addEventListener("loadeddata", onLoaded);
+      });
+    }
+
+    async function startCamera() {
+      if (stream) return true;
+      setError("");
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setError("この環境ではカメラにアクセスできません。HTTPS または localhost で開いてください。");
+        return false;
+      }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: "environment" }, width: { ideal: WIDTH }, height: { ideal: HEIGHT } }
+        });
+        poseCameraOnly.srcObject = stream;
+        await poseCameraOnly.play();
+        await waitForVideoReady(poseCameraOnly);
+        document.getElementById("start-camera-btn").classList.add("active");
+        return true;
+      } catch (error) {
+        setError("カメラのアクセスに失敗しました: " + error.message);
+        return false;
+      }
+    }
+
+    function stopCamera() {
+      if (stream) {
+        stream.getTracks().forEach(track => track.stop());
+        stream = null;
+        poseCameraOnly.srcObject = null;
+        document.getElementById("start-camera-btn").classList.remove("active");
+      }
+    }
+
+    async function loadModel() {
+      if (poseModel) return true;
+      if (modelLoadingPromise) return modelLoadingPromise;
+
+      setStatus("ポーズ推定モデルを読み込んでいます...");
+      modelLoadingPromise = (async () => {
+        try {
+          await tf.ready();
+          poseModel = await poseDetection.createDetector(
+            poseDetection.SupportedModels.BlazePose, {
+              runtime: "tfjs",
+              modelType: "full"
+            }
+          );
+          setStatus("モデルの読み込みが完了しました。");
+          return true;
+        } catch (error) {
+          setError("モデルのロードに失敗しました: " + error.message);
+          setStatus("");
+          return false;
+        } finally {
+          modelLoadingPromise = null;
+        }
+      })();
+
+      return modelLoadingPromise;
+    }
+
+    async function startPoseEstimation() {
+      if (poseEstimationRunning) return;
+      const cameraOk = await startCamera();
+      if (!cameraOk) return;
+      const modelOk = await loadModel();
+      if (!modelOk) return;
+
+      poseEstimationRunning = true;
+      document.getElementById("start-pose-btn").classList.add("active");
+      setStatus("ポーズ推定を実行中...");
+      updatePoseOverlay();
+    }
+
+    function stopPoseEstimation() {
+      poseEstimationRunning = false;
+      poseCtx.fillStyle = "black";
+      poseCtx.fillRect(0, 0, WIDTH, HEIGHT);
+      document.getElementById("start-pose-btn").classList.remove("active");
+      stopCamera();
+      setStatus("停止しました。");
+    }
+
+    async function updatePoseOverlay() {
+      if (!poseEstimationRunning) return;
+      if (poseCameraOnly.readyState >= 2) {
+        try {
+          const poses = await poseModel.estimatePoses(poseCameraOnly, { flipHorizontal: false });
+          poseCtx.fillStyle = "black";
+          poseCtx.fillRect(0, 0, WIDTH, HEIGHT);
+          drawPoses(poses);
+        } catch (error) {
+          console.error("ポーズ推定エラー:", error);
+        }
+      }
+      requestAnimationFrame(updatePoseOverlay);
+    }
+
+    function drawPoses(poses) {
+      const intrinsicWidth = poseCameraOnly.videoWidth || WIDTH;
+      const intrinsicHeight = poseCameraOnly.videoHeight || HEIGHT;
+      const scale = Math.min(WIDTH / intrinsicWidth, HEIGHT / intrinsicHeight);
+      const offsetX = (WIDTH - intrinsicWidth * scale) / 2;
+      const offsetY = (HEIGHT - intrinsicHeight * scale) / 2;
+
+      if (poses && poses.length > 0) {
+        const adjacentPairs = poseDetection.util.getAdjacentPairs(poseDetection.SupportedModels.BlazePose);
+        poses.forEach(pose => {
+          poseCtx.strokeStyle = "yellow";
+          poseCtx.lineWidth = 3;
+          adjacentPairs.forEach(pair => {
+            const kp1 = pose.keypoints[pair[0]];
+            const kp2 = pose.keypoints[pair[1]];
+            if (kp1.score > 0.3 && kp2.score > 0.3) {
+              poseCtx.beginPath();
+              poseCtx.moveTo(kp1.x * scale + offsetX, kp1.y * scale + offsetY);
+              poseCtx.lineTo(kp2.x * scale + offsetX, kp2.y * scale + offsetY);
+              poseCtx.stroke();
+            }
+          });
+          pose.keypoints.forEach(({ x, y, score }) => {
+            if (score > 0.3) {
+              poseCtx.fillStyle = "blue";
+              poseCtx.beginPath();
+              poseCtx.arc(x * scale + offsetX, y * scale + offsetY, 5, 0, 2 * Math.PI);
+              poseCtx.fill();
+            }
+          });
+        });
+      }
+    }
+
+    function captureScreenshotPose() {
+      const dataURL = poseCanvas.toDataURL("image/png");
+      const win = window.open("", "_blank");
+      if (!win) {
+        setError("ポップアップがブロックされました。ブラウザの設定を確認してください。");
+        return;
+      }
+      win.document.write(`<title>Pose Estimation</title><img src="${dataURL}" alt="Pose Estimation" style="max-width:100%;">`);
+      win.document.close();
+    }
+
+    function saveImagePose() {
+      const link = document.createElement("a");
+      link.download = "pose_estimation.png";
+      link.href = poseCanvas.toDataURL("image/png");
+      link.click();
+    }
+
+    initPoseCanvas();
+    loadModel();
+  </script>
+</body>
+</html>
